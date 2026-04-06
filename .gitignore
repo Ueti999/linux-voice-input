@@ -1,0 +1,16 @@
+# Never commit API keys or local config
+config.env
+*.env
+!config.env.example
+
+# Editor / OS junk
+*.swp
+*.swo
+*~
+.DS_Store
+.idea/
+.vscode/
+
+# Build artifacts (none expected, but just in case)
+*.tmp
+*.bak

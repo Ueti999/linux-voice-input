@@ -1,0 +1,141 @@
+#!/bin/bash
+# linux-voice-input — Toggle-style global voice input via OpenAI Whisper.
+#
+# 1st invocation: start recording (background, detached).
+# 2nd invocation: stop recording, transcribe via Whisper, type into focused window.
+#
+# Bind this script to a global hotkey (e.g. Super+V) in your DE.
+# Configuration file: ~/.config/voice-input/config.env
+#
+# https://github.com/Ueti999/linux-voice-input
+
+set -u
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/voice-input"
+CONFIG_FILE="$CONFIG_DIR/config.env"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+PIDFILE="$RUNTIME_DIR/voice-input.pid"
+WAVFILE="$RUNTIME_DIR/voice-input.wav"
+
+# ---------- 設定読み込み ----------
+if [ -f "$CONFIG_FILE" ]; then
+  # shellcheck source=/dev/null
+  source "$CONFIG_FILE"
+fi
+
+# デフォルト値
+: "${VOICE_INPUT_LANGUAGE:=}"        # 空 = Whisper の自動検出
+: "${VOICE_INPUT_MODEL:=whisper-1}"
+: "${VOICE_INPUT_AUDIO_FORMAT:=cd}"  # arecord -f の引数
+
+# ---------- 通知ヘルパー ----------
+notify() {
+  local title="$1" body="$2" urgency="${3:-normal}"
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -u "$urgency" "$title" "$body"
+  else
+    echo "[$title] $body" >&2
+  fi
+}
+
+# ---------- 前提チェック ----------
+if [ -z "${OPENAI_API_KEY:-}" ]; then
+  notify "Voice Input" "OPENAI_API_KEY is not set. See $CONFIG_FILE" critical
+  exit 1
+fi
+
+for cmd in arecord curl jq; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    notify "Voice Input" "Required command not found: $cmd" critical
+    exit 1
+  fi
+done
+
+# ---------- 既存プロセスチェック ----------
+if [ -f "$PIDFILE" ]; then
+  PID=$(cat "$PIDFILE" 2>/dev/null || echo "")
+
+  if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+    # ===== STOP & TRANSCRIBE =====
+    rm -f "$PIDFILE"
+
+    # SIGINT で arecord を停止 → WAV ヘッダが正しく書かれる
+    kill -INT "$PID" 2>/dev/null || true
+
+    # arecord 終了待ち (最大 1 秒)
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$PID" 2>/dev/null || break
+      sleep 0.1
+    done
+
+    if [ ! -s "$WAVFILE" ]; then
+      notify "Voice Input" "No audio captured" critical
+      rm -f "$WAVFILE"
+      exit 1
+    fi
+
+    notify "Voice Input" "Transcribing..."
+
+    # ----- OpenAI Whisper API へ送信 -----
+    CURL_ARGS=(
+      -sS https://api.openai.com/v1/audio/transcriptions
+      -H "Authorization: Bearer $OPENAI_API_KEY"
+      -F "file=@$WAVFILE"
+      -F "model=$VOICE_INPUT_MODEL"
+    )
+    if [ -n "$VOICE_INPUT_LANGUAGE" ]; then
+      CURL_ARGS+=(-F "language=$VOICE_INPUT_LANGUAGE")
+    fi
+
+    RESPONSE=$(curl "${CURL_ARGS[@]}")
+    rm -f "$WAVFILE"
+
+    TEXT=$(echo "$RESPONSE" | jq -r '.text // empty')
+
+    if [ -z "$TEXT" ]; then
+      ERR=$(echo "$RESPONSE" | jq -r '.error.message // "unknown error"')
+      notify "Voice Input" "Transcription failed: $ERR" critical
+      exit 1
+    fi
+
+    # ----- フォーカス中のウィンドウへ入力 -----
+    if [ "${XDG_SESSION_TYPE:-}" = "wayland" ]; then
+      if command -v wtype >/dev/null 2>&1; then
+        wtype -- "$TEXT"
+      elif command -v ydotool >/dev/null 2>&1; then
+        ydotool type -- "$TEXT"
+      elif command -v wl-copy >/dev/null 2>&1; then
+        printf '%s' "$TEXT" | wl-copy
+        notify "Voice Input" "Copied to clipboard (no wtype/ydotool)"
+      else
+        notify "Voice Input" "Cannot inject text on Wayland (install wtype)" critical
+        exit 1
+      fi
+    else
+      if command -v xdotool >/dev/null 2>&1; then
+        xdotool type --delay 0 -- "$TEXT"
+      elif command -v xclip >/dev/null 2>&1; then
+        printf '%s' "$TEXT" | xclip -selection clipboard
+        notify "Voice Input" "Copied to clipboard (xdotool not installed)"
+      else
+        notify "Voice Input" "Cannot inject text on X11 (install xdotool)" critical
+        exit 1
+      fi
+    fi
+
+    exit 0
+  fi
+
+  # PIDFILE はあるがプロセスは死んでいる → 古いゴミ
+  rm -f "$PIDFILE" "$WAVFILE"
+fi
+
+# ===== START RECORDING =====
+# setsid + 全 fd を /dev/null へ → 親スクリプト終了後も生存
+setsid arecord -q -f "$VOICE_INPUT_AUDIO_FORMAT" -t wav "$WAVFILE" \
+  </dev/null >/dev/null 2>&1 &
+RECORD_PID=$!
+echo "$RECORD_PID" > "$PIDFILE"
+disown 2>/dev/null || true
+
+notify "🎙 Voice Input" "Recording... (press hotkey again to stop)"
